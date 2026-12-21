@@ -22,7 +22,9 @@ readonly RELEASE_ASSET="monitor.zip"
 #GitHub API base of the release repository, overridable for mirrors and tests
 readonly DIST_API="${SINGULARITY_DIST_API:-https://api.github.com/repos/${DIST_REPO}}"
 readonly ARTIFACT_LIST_URL="${SINGULARITY_ARTIFACT_LIST_URL:-https://artifacts.jgscripts.com/json}"
-readonly CFX_LISTING_URL="https://runtime.fivem.net/artifacts/fivem/build_proot_linux/master/"
+#The old runtime.fivem.net directory listing now only redirects to this page.
+readonly CFX_LISTING_URL="https://docs.fivem.net/docs/server-download/?platform=legacy&os=linux&branch=latest"
+readonly CFX_DOWNLOAD_HOSTS='^https://(cfx-downloads\.akamaized\.net|runtime\.fivem\.net)/'
 readonly CFX_CHANGELOG_URL="https://changelogs-live.fivem.net/api/changelog/versions/linux/server"
 readonly DEFAULT_DIR="/opt/fivem"
 readonly PANEL_PORT=40120
@@ -780,22 +782,35 @@ choose_artifact() {
     fi
 
     #build number <tab> download url, newest first.
-    #The Cfx page used to be a plain directory index with relative links
-    #("./37175-<hash>/fx.tar.xz"); it is now an app that embeds absolute
-    #download URLs in JSON. Both forms are read. No match must not end the
-    #installer (set -e + pipefail): the fallback below takes over then.
+    #The Cfx download page is a Next.js app: every build sits in its
+    #__NEXT_DATA__ JSON as { downloadURL, subtitle: "build <n>" }. No match
+    #must not end the installer (set -e + pipefail): the fallbacks below take over then.
     if listing="$(fetch "$CFX_LISTING_URL")"; then
         listing="$(
-            {
-                { grep -oE "${CFX_LISTING_URL//./\\.}[0-9]+-[0-9a-f]+/fx\.tar\.xz" <<<"$listing" || true; } \
-                    | sed -E "s#^${CFX_LISTING_URL//./\\.}##"
-                { grep -oE '\./[0-9]+-[0-9a-f]+/fx\.tar\.xz' <<<"$listing" || true; } | sed -E 's#^\./##'
-            } \
-                | sed -E "s#^(([0-9]+)-[0-9a-f]+/fx\.tar\.xz)\$#\2\t${CFX_LISTING_URL}\1#" \
+            { sed 's#</script>#\n#g' <<<"$listing" \
+                | sed -n 's#.*<script id="__NEXT_DATA__" type="application/json"[^>]*>##p' \
+                | jq -r '.props.pageProps.legacy
+                    | [(.latest.linux // []), (.recommended.linux // [])] | add | .[]
+                    | select((.downloadURL | type) == "string" and (.subtitle | type) == "string")
+                    | [(.subtitle | capture("(?<b>[0-9]+)").b), .downloadURL] | @tsv' 2>/dev/null || true; } \
+                | { grep -E $'^[0-9]+\t'"${CFX_DOWNLOAD_HOSTS#^}" || true; } \
                 | sort -t$'\t' -k1,1nr | awk -F'\t' '!seen[$1]++'
         )" || listing=""
     else
         listing=""
+    fi
+    log "listing: $(grep -c . <<<"$listing" || true) builds from $CFX_LISTING_URL"
+    if [[ -z "$listing" ]]; then
+        #the page is gone or changed: the channel builds from the changelog API
+        local cfx_list
+        if cfx_list="$(fetch "$CFX_CHANGELOG_URL")"; then
+            listing="$(
+                { jq -r '. as $d | ["recommended","optional","latest","critical"][]
+                    | [($d[.] // "" | tostring), ($d[. + "_download"] // "")] | @tsv' <<<"$cfx_list" 2>/dev/null || true; } \
+                    | { grep -E $'^[0-9]+\t'"${CFX_DOWNLOAD_HOSTS#^}" || true; } \
+                    | sort -t$'\t' -k1,1nr | awk -F'\t' '!seen[$1]++'
+            )" || listing=""
+        fi
     fi
     if [[ -z "$listing" ]]; then
         #last resort: the recommended build from the artifact list itself

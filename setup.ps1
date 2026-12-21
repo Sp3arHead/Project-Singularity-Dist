@@ -36,7 +36,9 @@ function Invoke-SingularityInstaller {
     #GitHub API base of the release repository, overridable for mirrors and tests
     $DistApi = if ($env:SINGULARITY_DIST_API) { $env:SINGULARITY_DIST_API } else { "https://api.github.com/repos/$DistRepo" }
     $ArtifactListUrl = if ($env:SINGULARITY_ARTIFACT_LIST_URL) { $env:SINGULARITY_ARTIFACT_LIST_URL } else { 'https://artifacts.jgscripts.com/json' }
-    $CfxListingUrl = 'https://runtime.fivem.net/artifacts/fivem/build_server_windows/master/'
+    #The old runtime.fivem.net directory listing now only redirects to this page.
+    $CfxListingUrl = 'https://docs.fivem.net/docs/server-download/?platform=legacy&os=windows&branch=latest'
+    $CfxDownloadHosts = '^https://(cfx-downloads\.akamaized\.net|runtime\.fivem\.net)/'
     $CfxChangelogUrl = 'https://changelogs-live.fivem.net/api/changelog/versions/win32/server'
     $DefaultDir = 'C:\FiveM'
     $PanelPort = 40120
@@ -777,28 +779,52 @@ Supported systems: Windows 10, Windows 11, Windows Server 2019, Windows Server 2
             Write-Log "artifact list: recommended $recommended from $ArtifactListUrl"
         } else {
             Warn "$ArtifactListUrl is not reachable, falling back to the official Cfx source."
-            $cfx = Invoke-Fetch $CfxChangelogUrl
-            if ($cfx) { $recommended = [string]$cfx.recommended }
+        }
+        #The changelog API names the channels and links a server.zip for each of them
+        $cfx = Invoke-Fetch $CfxChangelogUrl
+        if ($cfx -and -not $recommended) { $recommended = [string]$cfx.recommended }
+        $zipFor = @{}
+        if ($cfx) {
+            foreach ($ch in 'recommended', 'optional', 'latest', 'critical') {
+                $b = [string]$cfx.$ch
+                $u = [string]$cfx."${ch}_download"
+                if ($b -and $u -match $CfxDownloadHosts -and $u -match '\.zip$') { $zipFor[$b] = $u }
+            }
+        }
+        if ($jg -and $jg.windowsDownloadLink -and $recommended -and -not $zipFor[$recommended] -and [string]$jg.windowsDownloadLink -match $CfxDownloadHosts) {
+            $zipFor[$recommended] = [string]$jg.windowsDownloadLink
         }
 
+        #The Cfx download page is a Next.js app: every build sits in its
+        #__NEXT_DATA__ JSON as { downloadURL, subtitle = "build <n>" }.
         $entries = @()
-        $listing = $null
+        $page = $null
         try {
             Write-Log "GET   $CfxListingUrl"
-            $listing = (Invoke-WebRequest -Uri $CfxListingUrl -TimeoutSec $NetTimeout -UseBasicParsing).Content
+            $html = (Invoke-WebRequest -Uri $CfxListingUrl -TimeoutSec $NetTimeout -UseBasicParsing -Headers @{ 'User-Agent' = 'project-singularity-installer' }).Content
+            $m = [regex]::Match($html, '<script id="__NEXT_DATA__" type="application/json"[^>]*>(.*?)</script>', 'Singleline')
+            if ($m.Success) { $page = $m.Groups[1].Value | ConvertFrom-Json }
+            else { Write-Log 'listing: no __NEXT_DATA__ block on the page' }
         } catch { Write-Log "listing failed: $($_.Exception.Message)" }
-        if ($listing) {
+        if ($page) {
+            $legacy = $page.props.pageProps.legacy
             $seen = @{}
-            #The Cfx page used to list relative "./<build>-<hash>/server.7z" links;
-            #it now embeds absolute download URLs. Both forms are read.
-            foreach ($m in [regex]::Matches($listing, '(?:\./|build_server_windows/master/)((\d+)-[0-9a-f]+)/server\.7z')) {
-                $num = $m.Groups[2].Value
-                if ($seen[$num]) { continue }
+            foreach ($item in @($legacy.latest.windows) + @($legacy.recommended.windows)) {
+                if (-not $item) { continue }
+                $url = [string]$item.downloadURL
+                $num = [regex]::Match([string]$item.subtitle, '\d+').Value
+                if (-not $num -or $seen[$num] -or $url -notmatch $CfxDownloadHosts) { continue }
                 $seen[$num] = $true
-                #every build folder also has a server.zip, which Windows can extract natively
-                $entries += [pscustomobject]@{ Build = [int]$num; Url = "$CfxListingUrl$($m.Groups[1].Value)/server.zip" }
+                #server.zip where Cfx links one (the channel builds), server.7z otherwise
+                if ($zipFor[$num]) { $url = $zipFor[$num] }
+                $entries += [pscustomobject]@{ Build = [int]$num; Url = $url }
             }
-            $entries = $entries | Sort-Object Build -Descending
+            $entries = @($entries | Sort-Object Build -Descending)
+            Write-Log "listing: $($entries.Count) builds from $CfxListingUrl"
+        }
+        #the page is gone or changed: offer the channel builds from the changelog API
+        if (-not $entries -and $zipFor.Count) {
+            $entries = @($zipFor.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Build = [int]$_.Key; Url = [string]$_.Value } } | Sort-Object Build -Descending)
         }
         if (-not $entries) {
             if ($jg -and $jg.windowsDownloadLink -and $recommended) {
@@ -837,11 +863,18 @@ Supported systems: Windows 10, Windows 11, Windows Server 2019, Windows Server 2
 
     function Install-Artifact($artifact, [string]$dir) {
         Info "Downloading FXServer build $($artifact.Build)"
-        $zip = Join-Path $WorkDir 'server.zip'
+        #server.zip for the channel builds, server.7z for the others; tar.exe reads both
+        $name = if ($artifact.Url -match '\.7z$') { 'server.7z' } else { 'server.zip' }
+        $zip = Join-Path $WorkDir $name
         Invoke-Download $artifact.Url $zip
         #neither source publishes checksums, so the archive is only checked for integrity
         Write-Log 'no checksum published by the artifact source, verifying the archive instead'
-        Invoke-Logged 'tar.exe' @('-tf', $zip)
+        try {
+            Invoke-Logged 'tar.exe' @('-tf', $zip)
+        } catch {
+            if ($name -eq 'server.7z') { Fail "tar.exe on this Windows cannot read $name. Run the installer again and pick the recommended build, which comes as server.zip." }
+            throw
+        }
         Invoke-Logged 'tar.exe' @('-xf', $zip, '-C', $dir)
         if (-not (Test-Path -LiteralPath (Join-Path $dir 'FXServer.exe'))) { Fail 'The artifact does not contain FXServer.exe.' }
         Ok "FXServer extracted to $dir"
